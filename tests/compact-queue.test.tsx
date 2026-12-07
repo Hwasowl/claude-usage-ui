@@ -101,3 +101,42 @@ test('다른 세션이 저장한 5시간/주간 값이 쉬고 있는 세션에�
   expect(seen.at(-1)).toBe(42)
   await ui.unmount()
 })
+
+// 공유 저장소를 Map으로 흉내 내고, 배너에 들어간 5시간 값을 기록
+const sharedEngine = (on: any) => {
+  const clock = mock.clock(on)
+  const store = new Map<string, unknown>()
+  on('store.get', (_: any, e: any) => ({ value: store.get(e.key) }))
+  on('store.set', (_: any, e: any) => (store.set(e.key, e.value), { value: undefined }))
+  on('command.list', () => ({ value: [{ name: 'cs-on' }, { name: 'cs-off' }] }))
+  on('session.usage', () => ({ value: USAGE }))
+  on('session.id', () => ({ value: 's1' }))
+  on('agent.list', () => ({ value: [] }))
+  on('command.run', () => ({ text: '' }))
+  on('session.measure', (_: any, e: any) => ({ changed: e.changed }))
+  return { clock, store }
+}
+const five = (percentUsed: number, resetsAt: string) => [{ kind: 'five_hour', percentUsed, resetsAt }]
+const measure = ($: any, rateLimits: unknown) =>
+  $.session.measure({ context: USAGE.context, rateLimits, changed: ['rateLimits'] })
+
+test('계정을 바꿔 리셋 시각이 더 이른 값이 와도 마지막에 받은 값을 씀', async ($, on) => {
+  const { store } = sharedEngine(on)
+  await measure($, five(70, '2999-01-02T00:00:00Z')) // 이전 계정
+  await measure($, five(5, '2999-01-01T00:00:00Z')) // 새 계정: 리셋이 더 이르고 퍼센트도 작음
+  expect((store.get('lastLimits') as any)[0].percentUsed).toBe(5)
+})
+
+test('/login 하면 이전 계정 5시간/주간 값을 지움', async ($, on) => {
+  const { store } = sharedEngine(on)
+  const seen: unknown[] = []
+  on('state.set', (_: any, e: any, next: any) => {
+    if (e.key === 'usage') seen.push(e.value?.rateLimits)
+    return next(e)
+  })
+  await measure($, five(70, '2999-01-02T00:00:00Z'))
+  expect((seen.at(-1) as any)[0].percentUsed).toBe(70)
+  await $.command.run({ command: 'login', args: '' })
+  expect(store.get('lastLimits')).toEqual([])
+  expect(seen.at(-1)).toEqual([])
+})

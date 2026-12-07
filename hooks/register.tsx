@@ -144,36 +144,28 @@ const ensureCommands = async ($: EngineInterface) => {
   if (!have.includes('cs-off')) await $.command.register({ name: 'cs-off', description: '사용량 배너 끄기' })
 }
 
-// 5시간/주간은 계정 단위라 세션이 바뀌어도 같음. 새 세션에서 비어 있으면 마지막에 본 값을 씀
+// 5시간/주간은 계정 단위라 세션이 바뀌어도 같음. 공유 저장소 값을 먼저 쓰고, 없으면 이 세션 값
+// 세션이 들고 있는 값은 마지막 답변 시점 것이라 오래 쉰 세션이나 다른 계정일 때 낡았을 수 있어서 저장하지 않음
 const withLast = async ($: EngineInterface, u: Usage): Promise<Usage> => {
-  if (u.rateLimits.length > 0) {
-    const raw = await $.store.get('lastLimits')
-    const merged = newest(Array.isArray(raw) ? (raw as Limit[]) : [], u.rateLimits)
-    await $.store.set('lastLimits', merged)
-    return { ...u, rateLimits: expire(merged) }
-  }
   const rateLimits = await storedLimits($)
   return rateLimits ? { ...u, rateLimits } : u
 }
-// 세션마다 마지막 답변 시점의 값을 들고 있어서, 오래 쉰 세션은 낡은 값(예: 37%)을 줌. 값에 시각이 없으므로
-// 종류별로 리셋 시각이 늦은 쪽(새 구간)을, 같으면 퍼센트가 큰 쪽을 새 값으로 봄(한 구간 안에선 줄지 않음)
-const newest = (a: readonly Limit[], b: readonly Limit[]): Limit[] => {
-  const t = (r?: Limit) => (r?.resetsAt ? new Date(r.resetsAt).getTime() : 0)
-  const kinds = [...new Set([...a, ...b].map(r => r.kind))]
-  return kinds.map(kind => {
-    const x = a.find(r => r.kind === kind)
-    const y = b.find(r => r.kind === kind)
-    if (!x || !y) return (x ?? y)!
-    if (t(x) !== t(y)) return t(x) > t(y) ? x : y
-    return (y.percentUsed ?? 0) >= (x.percentUsed ?? 0) ? y : x
-  })
+// 방금 온 답변의 값은 지금 로그인한 계정의 실제 값이므로 비교 없이 덮어씀(마지막으로 받은 값이 이김).
+// 값끼리 비교(리셋 시각·퍼센트)하면 /login 으로 계정을 바꿨을 때 이전 계정 값이 계속 이겼음
+const remember = ($: EngineInterface, ls: readonly Limit[]) => $.store.set('lastLimits', ls)
+// /login, /logout 직후: 다음 답변 전까진 새 계정 값을 알 수 없음(엔진은 답변에 실려 온 값만 앎).
+// 이전 계정 숫자를 보여주느니 빈 값([])으로 둠. 빈 배열도 '저장된 값'이라 세션 자체 값으로 돌아가지 않음
+const forget = async ($: EngineInterface) => {
+  await remember($, [])
+  const cur = await read($, usage)
+  if (cur) await update($, usage, () => ({ ...cur, rateLimits: [] }))
 }
 // 리셋 시각이 지난 값은 이미 초기화된 것이므로 0%로 봄
 const expire = (ls: readonly Limit[]): Limit[] => {
   const now = Date.now()
   return ls.map(r => (r.resetsAt && new Date(r.resetsAt).getTime() <= now ? { kind: r.kind, percentUsed: 0 } : r))
 }
-// 모든 세션이 같은 저장소에 쓰고, 쓸 때 더 새 값만 남기므로 여기엔 어느 세션이든 가장 최근 값이 있음
+// 모든 세션이 답변을 받을 때마다 같은 저장소에 덮어쓰므로 여기엔 어느 세션이든 가장 최근 값이 있음
 const storedLimits = async ($: EngineInterface): Promise<Limit[] | undefined> => {
   const saved = await $.store.get('lastLimits')
   return Array.isArray(saved) ? expire(saved as Limit[]) : undefined
@@ -257,6 +249,13 @@ export const register: Register = on => {
     await recheck($)
     return r
   })
+  // 계정이 바뀌면 이전 계정의 5시간/주간을 지움. 다른 세션은 10초 동기화로 같이 비워짐
+  for (const command of ['login', 'logout'])
+    on('command.run', { command }, async ($, e, next) => {
+      const r = await next(e)
+      await forget($)
+      return r
+    })
   on('config.set', async ($, e, next) => {
     const r = await next(e)
     if (/compact/i.test(e.key)) await recheck($)
@@ -320,6 +319,8 @@ export const register: Register = on => {
     await refreshAgents($)
     // 다른 경로(설정 파일 직접 수정 등)로 바뀐 것도 답변이 올 때마다 다시 읽어 맞춤
     maxFor = undefined
+    // 사용량이 실제로 움직였을 때만 저장. 컨텍스트만 바뀐 측정(모델 변경 등)은 쉬던 세션의 낡은 값을 들고 옴
+    if (e.changed.includes('rateLimits') && e.rateLimits.length) await remember($, e.rateLimits)
     const u = await withLast($, { ...(await ctxOf($, e.context)), rateLimits: e.rateLimits })
     await update($, usage, () => u)
     return next(e)
