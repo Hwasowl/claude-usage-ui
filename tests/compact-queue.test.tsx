@@ -140,3 +140,81 @@ test('/login 하면 이전 계정 5시간/주간 값을 지움', async ($, on) =
   expect(store.get('lastLimits')).toEqual([])
   expect(seen.at(-1)).toEqual([])
 })
+
+test('백그라운드 셸은 완료 알림이 어디로 오든 목록에서 빠지고, 중간 소식에는 남음', async ($, on) => {
+  const { clock } = engine(on)
+  on('tool.call', (_: any, e: any) => ({ result: { backgroundTaskId: e.command, backgroundEndsWithFinalResponse: e.command === 'b2' || undefined } }) as any)
+  on('turn.complete', () => ({ text: '' }))
+  const run = (command: string, agentId?: string) => $.tool.call({ tool: 'Bash', command, agentId } as any)
+  const append = (text: string, agentId?: string) =>
+    ($ as any).session.append({ message: { type: 'user', role: 'user', content: [{ type: 'text', text }] }, door: 'delivery', origin: { kind: 'task-notification' }, uuid: 'u', agentId })
+  const ui = await $.ui.mount({ ...BAND, viewport: { columns: 120, rows: 30 } } as any)
+  const has = async (id: string) => (await ui.find({ type: 'Text', text: id })) !== undefined
+
+  await run('b1')
+  await run('b2', 'a1')
+  await clock.settle()
+  expect([await has('b1'), await has('b2')]).toEqual([true, true])
+  await append('<task-notification><task-id>b1</task-id><summary>입력 대기</summary></task-notification>')
+  await clock.settle()
+  expect(await has('b1')).toBe(true)
+  await append('<task-notification><task-id>b1</task-id><status>completed</status></task-notification>', 'a1')
+  // b2는 알림 없이 서브에이전트 턴과 함께 끝남
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer', agentId: 'a1' } as any)
+  await clock.settle()
+  expect([await has('b1'), await has('b2')]).toEqual([false, false])
+  await ui.unmount()
+})
+
+test('턴이 끝난 서브에이전트는 waiting이어도 목록에 안 나옴', async ($, on) => {
+  mock.store(on)
+  mock.clock(on)
+  on('command.list', () => ({ value: [{ name: 'cs-on' }, { name: 'cs-off' }] }))
+  on('session.usage', () => ({ value: USAGE }))
+  on('session.id', () => ({ value: 's1' }))
+  on('agent.list', () => ({
+    value: [
+      { id: 'a1', description: '끝난 것', type: 'Explore', status: 'waiting', taskStatus: 'completed' },
+      { id: 'a2', description: '도는 것', type: 'Explore', status: 'running', taskStatus: 'running' },
+    ],
+  }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await $.turn.start({ text: '', turnId: 'x', agentId: 'a2' })
+  const ui = await $.ui.mount(BAND as any)
+  expect(await ui.find({ type: 'Text', text: '끝난 것' })).toBe(undefined)
+  expect((await ui.find({ type: 'Text', text: '도는 것' }))?.text).toBe('도는 것')
+  await ui.unmount()
+})
+
+test('자동 압축 직후 줄어든 값을 보여주고, 비용만 바뀐 측정에는 압축 전 값으로 돌아가지 않음', async ($, on) => {
+  mock.store(on)
+  const clock = mock.clock(on)
+  let tokens = 160_000
+  let total = 160_000
+  on('session.usage', (_: any, e: any) => ({
+    value: { ...USAGE, context: { window: 200_000, tokens, breakdown: e.breakdown && { rawMaxTokens: 200_000, totalTokens: total } } },
+  }))
+  on('command.list', () => ({ value: [{ name: 'cs-on' }, { name: 'cs-off' }] }))
+  on('session.id', () => ({ value: 's1' }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.measure', (_: any, e: any) => ({ changed: e.changed }))
+  on('session.compact', () => ({ messages: [{ role: 'user', text: '요약', toolUses: [] }], tokensAfter: 5_000 }) as any)
+  const seen: number[] = []
+  on('state.set', (_: any, e: any, next: any) => {
+    if (e.key === 'usage') seen.push(e.value?.contextTokens)
+    return next(e)
+  })
+  const measure = (changed: string[]) => $.session.measure({ context: { window: 200_000, tokens }, rateLimits: [], changed } as any)
+
+  await measure(['context'])
+  expect(seen.at(-1)).toBe(160_000)
+  await ($ as any).session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hi', toolUses: [] }] })
+  total = 60_000 // 훅이 끝난 뒤에야 압축된 대화가 들어감
+  await clock.advance(400)
+  expect(seen.at(-1)).toBe(60_000)
+  await measure(['cost'])
+  expect(seen.at(-1)).toBe(60_000)
+  tokens = 63_000
+  await measure(['context'])
+  expect(seen.at(-1)).toBe(63_000)
+})

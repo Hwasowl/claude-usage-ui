@@ -13,23 +13,26 @@ const compactQueued = atom({ plugin: 'usage-band', key: 'compactQueued' } as con
 
 // 끝나지 않은 서브에이전트만 보여줌
 const ACTIVE = ['pending', 'running', 'waiting']
+// 턴이 끝난 서브에이전트는 자기가 띄운 백그라운드 작업이 남아 있으면 status가 계속 waiting이라 taskStatus로 거름
+const ENDED = ['completed', 'failed', 'killed']
 const STATUS_KO: Record<string, string> = { pending: '대기', running: '실행 중', waiting: '기다리는 중' }
 let poll: { cancel: () => void } | undefined
 // 백그라운드로 돌린 셸 명령(Bash/PowerShell). 엔진에 목록 API가 없어서 시작은 도구 결과의 작업 id로,
-// 끝은 완료 알림이나 TaskStop으로 직접 지움.
+// 끝은 완료 알림이나 TaskStop으로 직접 지움. 알림 없이 턴과 함께 종료되는 셸은 endsWithTurn에 적어 둠
 // shortcut: 모듈 변수라 /reload-plugins 하면 그 전에 시작한 셸은 목록에서 빠짐, 문제되면 $.state로 옮길 것
 const shells = new Map<string, Bg>()
+const endsWithTurn = new Map<string, string | undefined>() // 셸 id → 에이전트 id(본 대화는 undefined)
 // 목록을 다시 읽어 상태에 넣음. 하나라도 돌고 있으면 1초마다 다시 읽고(실행 시간 갱신 겸), 다 끝나면 멈춤
 // (끝남을 알려주는 이벤트가 따로 없어서 도는 동안만 짧게 확인)
 const refreshAgents = async ($: EngineInterface) => {
   const list = await $.agent.list().catch(() => [])
   const t = await $.clock.now()
   const prev = await read($, agents)
-  // 엔진이 시작 시각을 주지 않으므로 처음 보인 시각을 이어서 씀
+  // 시작 시각을 주지 않는 구버전 엔진에서는 처음 보인 시각을 이어서 씀
   const since = (id: string) => prev.find(p => p.id === id)?.startedAt ?? t
   const v: Bg[] = list
-    .filter(a => ACTIVE.includes(a.status))
-    .map((a): Bg => ({ id: a.id, description: a.description || a.name || a.type, type: a.type, status: a.status, startedAt: since(a.id) }))
+    .filter(a => ACTIVE.includes(a.status) && !ENDED.includes(a.taskStatus))
+    .map((a): Bg => ({ id: a.id, description: a.description || a.name || a.type, type: a.type, status: a.status, startedAt: a.startTime ?? since(a.id) }))
     .concat([...shells.values()])
   if (JSON.stringify(prev) !== JSON.stringify(v)) await update($, agents, () => v)
   if (v.length) await update($, tick, () => t)
@@ -49,6 +52,7 @@ const trackShell = async ($: EngineInterface, e: any, next: (e: any) => Promise<
   const id = r?.result?.backgroundTaskId
   if (typeof id === 'string') {
     shells.set(id, { id, description: e.description || e.command || id, type: 'shell', status: 'running', startedAt: await $.clock.now() })
+    if (r.result.backgroundEndsWithFinalResponse) endsWithTurn.set(id, e.agentId)
     await refreshAgents($)
   }
   return r
@@ -89,24 +93,17 @@ const STYLE = `<style>text{font-family:system-ui,'Malgun Gothic',sans-serif}.l{f
 // 칸 윗줄 글자(이름 + 작은 설명). 글자 길이만큼만 폭을 잡음(한글 12px, 그 외 6.5px 정도로 어림)
 const textW = (t: string, ko: number, en: number) =>
   [...t].reduce((w, ch) => w + (/[가-힣]/.test(ch) ? ko : /[ ./]/.test(ch) ? en * 0.6 : /[MW]/.test(ch) ? en * 1.6 : en), 0)
-const svgLabel = (name: string, note: string) => {
-  // 끝에 2px 여유: 어림이 모자라 마지막 글자(M 등)가 잘리지 않게
-  const w = Math.ceil(textW(name, 12, 7) + 6 + textW(note, 11, 6.2)) + 2
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="14" viewBox="0 0 ${w} 14">
-${STYLE}<text x="0" y="11" class="l">${name}<tspan class="m" dx="6">${note}</tspan></text></svg>`
-}
-const svgValue = (v: string) =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="14" viewBox="0 0 40 14">
-${STYLE}<text x="40" y="11" class="v" text-anchor="end">${v}</text></svg>`
-// 칸 막대
-// viewBox 없이 퍼센트 길이라 남은 폭을 다 써도 모양이 안 늘어남
+// 한 칸(이름, 설명, 퍼센트, 막대)을 그림 하나로 그림. viewBox 없이 퍼센트 길이라 폭이 변해도 모양이 안 늘어남.
+// 그림 안의 max-width는 창이 아니라 그림 자신의 폭 기준이라, 칸이 좁아 글자가 겹칠 때만 설명을 숨김
 // 말풍선(isInteractive + title)은 시도했으나 배너에서 그림 칸이 크게 부풀어 레이아웃이 깨져 뺌
-const svgBar = (n: number | undefined, c: string) => {
-  const w = Math.max(0, Math.min(100, n ?? 0))
-  // 위 3px 띄움: 글자줄(14px)과 합쳐 5시간/주간 칸처럼 글자 아래 17px 지점에 막대가 오게
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="8">
-${STYLE}<rect x="0" y="3" width="100%" height="5" rx="2.5" class="t"/>
-<rect x="0" y="3" width="${w}%" height="5" rx="2.5" class="${c}"/></svg>`
+const svgCell = (name: string, note: string, n: number | undefined, c: string) => {
+  const fit = Math.ceil(textW(name, 12, 7) + 6 + textW(note, 11, 6.2)) + 42 // 42: 퍼센트 글자와 여유
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="22">
+${STYLE}<style>@media (max-width:${fit}px){.m{display:none}}</style>
+<text x="0" y="11" class="l">${name}<tspan class="m" dx="6">${note}</tspan></text>
+<text x="100%" y="11" class="v" text-anchor="end">${pct(n)}</text>
+<rect x="0" y="17" width="100%" height="5" rx="2.5" class="t"/>
+<rect x="0" y="17" width="${Math.max(0, Math.min(100, n ?? 0))}%" height="5" rx="2.5" class="${c}"/></svg>`
 }
 // 상세 항목 순서: 실제로 쓰는 항목을 많은 순으로 먼저, 그다음 나중에 불러오는 항목, 압축 여유분, 빈 공간
 const KIND_ORDER = { used: 0, deferred: 1, buffer: 2, free: 3 } as const
@@ -122,18 +119,23 @@ const ctxText = (u: Usage) =>
 let maxFor: { window: number; max: number } | undefined
 // 호버 상세용: 마지막으로 읽은 항목별 분해. 그리는 중엔 계산을 새로 하지 않고 이걸 보여줌(답변마다 갱신)
 let lastBreakdown: SessionContextBreakdown | undefined
-// 압축 직후 토큰 수. 엔진은 다음 답변이 올 때까지 압축 전 값을 주므로 그동안 이걸 보여줌
-let compacted: number | undefined
+// 압축 직후 토큰 수(after). 엔진은 다음 답변이 올 때까지 압축 전 값(before)이나 빈 값을 주므로 그동안 이걸 보여줌
+let compacted: { before?: number; after: number } | undefined
+const readBreakdown = async ($: EngineInterface) => {
+  const c = await $.session.usage({ breakdown: 'summary' }).then(r => r.context, () => undefined)
+  const b = c?.breakdown
+  if (b) lastBreakdown = b
+  // 세션이 아직 안 붙어 분해가 없으면 캐시하지 않고 다음에 다시 시도
+  if (c && b?.rawMaxTokens) maxFor = { window: c.window, max: b.rawMaxTokens }
+  return b
+}
 const ctxOf = async ($: EngineInterface, c: SessionContextUsage) => {
-  if (maxFor?.window !== c.window) {
-    const b = await $.session.usage({ breakdown: 'summary' }).then(r => r.context.breakdown, () => undefined)
-    if (b) lastBreakdown = b
-    // 세션이 아직 안 붙어 분해가 없으면 캐시하지 않고 다음에 다시 시도
-    if (b?.rawMaxTokens) maxFor = { window: c.window, max: b.rawMaxTokens }
-  }
+  if (maxFor?.window !== c.window) await readBreakdown($)
   const max = maxFor?.window === c.window ? maxFor.max : c.window
   const percent = c.tokens === undefined ? c.percent : Math.min(100, (c.tokens / max) * 100)
-  if (compacted !== undefined) return { contextPercent: Math.min(100, (compacted / max) * 100), contextTokens: compacted, contextMax: max }
+  // 압축 전과 다른 값이 와야 새 답변의 실제 값임. 비용만 바뀐 측정은 압축 전 값을 그대로 들고 옴
+  if (compacted && c.tokens !== undefined && c.tokens !== compacted.before) compacted = undefined
+  if (compacted) return { contextPercent: Math.min(100, (compacted.after / max) * 100), contextTokens: compacted.after, contextMax: max }
   return { contextPercent: percent, contextTokens: c.tokens, contextMax: max }
 }
 
@@ -182,7 +184,7 @@ const syncLimits = async ($: EngineInterface) => {
 }
 const startSync = async ($: EngineInterface) => {
   const id = await $.session.id()
-  if (!syncs.has(id)) syncs.set(id, $.clock.every(10_000, () => void syncLimits($)))
+  if (!syncs.has(id)) syncs.set(id, $.clock.every(3000, () => void syncLimits($)))
 }
 
 // 본 대화의 응답이 진행 중인지. turn.start/turn.complete(agentId 없음)로 켜고 끔
@@ -211,9 +213,9 @@ const setOn = async ($: EngineInterface, on: boolean) => {
   await $.store.set('isOn', on)
 }
 
-// /autocompact 로 압축 기준을 바꾸면 모델 창은 그대로라 캐시가 안 풀림. 명령이 끝나면 다시 읽음
+// 압축 기준(/autocompact, 설정 파일 등)과 항목별 분해를 다시 읽어 배너에 반영. 읽는 동안엔 이전 기준으로 계속 보여줌
 const recheck = async ($: EngineInterface) => {
-  maxFor = undefined
+  await readBreakdown($)
   const u = await $.session.usage()
   const v = await withLast($, { ...(await ctxOf($, u.context)), rateLimits: u.rateLimits })
   await update($, usage, () => v)
@@ -228,6 +230,8 @@ export const register: Register = on => {
     const u = await $.session.usage()
     { const v = await withLast($, { ...(await ctxOf($, u.context)), rateLimits: u.rateLimits }); await update($, usage, () => v) }
     await startSync($)
+    // 다시 불러오면 모듈 변수(타이머)는 사라지고 목록 상태만 남으므로 다시 맞춤
+    await refreshAgents($)
     return next(e)
   })
 
@@ -249,7 +253,7 @@ export const register: Register = on => {
     await recheck($)
     return r
   })
-  // 계정이 바뀌면 이전 계정의 5시간/주간을 지움. 다른 세션은 10초 동기화로 같이 비워짐
+  // 계정이 바뀌면 이전 계정의 5시간/주간을 지움. 다른 세션은 3초 동기화로 같이 비워짐
   for (const command of ['login', 'logout'])
     on('command.run', { command }, async ($, e, next) => {
       const r = await next(e)
@@ -263,14 +267,20 @@ export const register: Register = on => {
   })
 
   on('session.compact', async ($, e, next) => {
+    // 서브에이전트 자기 압축과 미리 계산(precompute)은 본 대화가 안 바뀜
+    if (e.agentId || e.trigger === 'precompute') return next(e)
+    const before = (await $.session.usage()).context.tokens
     const r = await next(e)
-    // 서브에이전트 자기 압축, 미리 계산(precompute), 건너뜀은 본 대화가 안 바뀜
-    if (r.skip === undefined && !e.agentId && e.trigger !== 'precompute') {
-      maxFor = undefined
-      const b = await $.session.usage({ breakdown: 'summary' }).then(x => x.context.breakdown, () => undefined)
-      if (b) lastBreakdown = b
-      compacted = r.tokensAfter ?? b?.totalTokens
-      await recheck($)
+    if (r.skip === undefined) {
+      compacted = undefined
+      // 압축된 대화는 이 훅이 끝난 뒤에야 들어가므로 훅 밖에서 분해를 다시 읽음.
+      // tokensAfter는 시스템 프롬프트와 도구가 빠진 값이라 실제보다 훨씬 작음. 분해가 아직 압축 전 크기일 때만 대신 씀
+      $.clock.after(300, async () => {
+        const total = (await readBreakdown($))?.totalTokens
+        const after = total !== undefined && total < (before ?? Infinity) * 0.9 ? total : r.tokensAfter
+        if (after !== undefined) compacted = { before, after }
+        await recheck($)
+      })
     }
     return r
   })
@@ -288,6 +298,13 @@ export const register: Register = on => {
   })
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
+    let hit = false
+    for (const [id, owner] of endsWithTurn)
+      if (owner === e.agentId) {
+        endsWithTurn.delete(id)
+        hit = shells.delete(id) || hit
+      }
+    if (hit || e.agentId !== undefined) await refreshAgents($)
     if (e.agentId === undefined) {
       busy = false
       // 턴이 기다리는 훅 안에서는 명령 실행이 거부되므로 타이머로 훅 밖에서 실행
@@ -304,25 +321,26 @@ export const register: Register = on => {
     if (id && shells.delete(id)) await refreshAgents($)
     return r
   })
-  // 끝나면 오는 완료 알림 본문에 작업 id가 들어 있음. 형식에 기대지 않고 id가 들어 있는지만 봄
-  on('prompt.submit', async ($, e, next) => {
-    if (e.origin?.kind === 'task-notification' && shells.size) {
+  // 완료 알림은 새 턴으로도, 도는 턴 중간에도, 셸을 띄운 서브에이전트 쪽으로도 옴. 모두 대화에 줄로 남으므로 거기서 잡음.
+  // <status>가 없는 알림은 중간 소식(입력 대기 등)이라 지우지 않음
+  on('session.append', async ($, e, next) => {
+    if (shells.size) {
+      const text = JSON.stringify(e.message.content)
       let hit = false
-      for (const id of [...shells.keys()]) if (e.text.includes(id)) hit = shells.delete(id) || hit
+      if (text.includes('<status>'))
+        for (const id of [...shells.keys()]) if (text.includes(`<task-id>${id}</task-id>`)) hit = shells.delete(id) || hit
       if (hit) await refreshAgents($)
     }
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
-    compacted = undefined
-    await refreshAgents($)
-    // 다른 경로(설정 파일 직접 수정 등)로 바뀐 것도 답변이 올 때마다 다시 읽어 맞춤
-    maxFor = undefined
     // 사용량이 실제로 움직였을 때만 저장. 컨텍스트만 바뀐 측정(모델 변경 등)은 쉬던 세션의 낡은 값을 들고 옴
     if (e.changed.includes('rateLimits') && e.rateLimits.length) await remember($, e.rateLimits)
     const u = await withLast($, { ...(await ctxOf($, e.context)), rateLimits: e.rateLimits })
     await update($, usage, () => u)
+    // 분해 계산은 느릴 수 있어 숫자를 먼저 보여준 뒤 훅 밖에서 함(다음 측정이 밀리지 않게)
+    if (e.changed.includes('context')) $.clock.after(1, () => void recheck($))
     return next(e)
   })
 
@@ -367,40 +385,36 @@ export const register: Register = on => {
                 <Text color={dot(a.status)} dimColor={!dot(a.status)}>•</Text>
                 <Text wrap="truncate">{a.description}</Text>
               </Box>
-              <Text dimColor>{a.type}</Text>
-              <Box width={9} justifyContent="flex-end"><Text dimColor>{elapsed(t - (a.startedAt ?? t))}</Text></Box>
-              <Box width={10} justifyContent="flex-end"><Text dimColor>{STATUS_KO[a.status] ?? a.status}</Text></Box>
+              {cols >= 80 ? <Text dimColor>{a.type}</Text> : null}
+              <Box width={11} justifyContent="flex-end"><Text dimColor>{elapsed(t - (a.startedAt ?? t))}</Text></Box>
+              {cols >= 60 ? <Box width={11} justifyContent="flex-end"><Text dimColor>{STATUS_KO[a.status] ?? a.status}</Text></Box> : null}
             </Box>
           ))}
         </Box>
       </Box>
     ) : null
     if (Svg) {
-      // 세 칸 모두 같은 구조(윗줄 글자/퍼센트, 아랫줄 막대)에 폭 0에서 똑같이 늘어나게 해서 창이 좁아도 고르게 줄어듦
+      // 세 칸 모두 폭 0에서 똑같이 늘어나 고르게 줄어듦. 아주 좁으면(휴대폰 등) 세로로 쌓음
+      const stack = cols < 50
       const cell = (key: string, name: string, note: string, n: number | undefined, cls: string) => (
-        <Box key={key} width={0} flexGrow={1} flexShrink={1} minWidth={0} flexDirection="column">
-          <Box alignItems="center" overflow="hidden">
-            <Svg key={`${key}label`} source={svgLabel(name, note)} alt={`${name} ${note}`} />
-            <Box flexGrow={1} />
-            <Svg key={`${key}pct`} source={svgValue(pct(n))} alt={pct(n)} />
-          </Box>
-          <Svg key={`${key}band`} source={svgBar(n, cls)} alt={`${name} ${pct(n)}`} />
+        <Box key={key} width={stack ? '100%' : 0} flexGrow={stack ? 0 : 1} flexShrink={1} minWidth={0} flexDirection="column">
+          <Svg key={`${key}band`} source={svgCell(name, note, n, cls)} alt={`${name} ${pct(n)} ${note}`} />
         </Box>
       )
       const b = lastBreakdown
       const open = await read($, ctxOpen)
       const max = b?.rawMaxTokens || 1
       const line = (key: string, name: string, colr: string | undefined, tokens: string, part: string, dim = false) => (
-        <Box key={key} gap={3}>
+        <Box key={key} gap={cols < 80 ? 1 : 3}>
           <Box width={2}><Text color={colr}>{colr ? '■' : ' '}</Text></Box>
-          <Box flexGrow={1}><Text dimColor={dim}>{name}</Text></Box>
+          <Box flexGrow={1} flexShrink={1} minWidth={0}><Text dimColor={dim} wrap="truncate">{name}</Text></Box>
           <Box width={12} justifyContent="flex-end"><Text dimColor={dim}>{tokens}</Text></Box>
           <Box width={9} justifyContent="flex-end"><Text dimColor>{part}</Text></Box>
         </Box>
       )
       return (
         <Box flexDirection="column">
-          <Box alignItems="center" gap={3}>
+          <Box flexDirection={stack ? 'column' : 'row'} alignItems={stack ? 'stretch' : 'center'} gap={stack ? 1 : cols < 80 ? 2 : 3}>
             {cell('five', '5시간', reset(u.rateLimits, 'five_hour'), five, tone(five, lv.five))}
             {cell('week', '주간', reset(u.rateLimits, 'seven_day'), week, tone(week, lv.week))}
             {cell('ctx', '컨텍스트', ctxText(u), ctx, tone(ctx, lv.ctx, 'ok'))}
@@ -436,16 +450,16 @@ export const register: Register = on => {
       )
     }
     const col = (name: string, n: number | undefined, note: string, l: Level) => (
-      <Box key={name} marginRight={2}>
+      <Box key={name} marginRight={2} flexShrink={0}>
         <Text dimColor>{name} </Text>
         <Text color={color(n, l)}>{bar(n)}</Text>
         <Text> {pct(n)} </Text>
-        <Text dimColor>{note}</Text>
+        {cols >= 110 ? <Text dimColor>{note}</Text> : null}
       </Box>
     )
     return (
       <Box flexDirection="column">
-        <Box>
+        <Box flexWrap="wrap">
           {col('5시간', five, reset(u.rateLimits, 'five_hour'), lv.five)}
           {col('주간', week, reset(u.rateLimits, 'seven_day'), lv.week)}
           {col('컨텍스트', ctx, ctxText(u), lv.ctx)}
